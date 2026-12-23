@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
-import { prisma } from "@/lib/prisma";
+import { findOrderByBookingRef } from "@/lib/store/runtime-store";
 import { sendTicketConfirmationEmail } from "@/lib/email";
 
 export async function POST(
@@ -17,20 +17,14 @@ export async function POST(
     const includePreviewHtml =
       request.nextUrl.searchParams.get("preview") === "1";
 
-    const order = await prisma.order.findFirst({
-      where: {
-        bookingRef,
-        userId: session.user.id,
-      },
-      select: { id: true, bookingRef: true },
-    });
-
+    const order = await findOrderByBookingRef(bookingRef, session.user.id);
     if (!order) {
       return NextResponse.json({ error: "Order not found" }, { status: 404 });
     }
 
     const result = await sendTicketConfirmationEmail(order.bookingRef, {
       includePreviewHtml,
+      userId: session.user.id,
     });
 
     return NextResponse.json({ email: result });

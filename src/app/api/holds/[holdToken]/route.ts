@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/auth";
-import { prisma } from "@/lib/prisma";
 import { releaseSeatHolds } from "@/lib/booking/hold-service";
+import {
+  getMemoryStore,
+  purgeExpiredMemoryHolds,
+  readCookieHold,
+} from "@/lib/store/runtime-store";
 
 export async function GET(
   _request: NextRequest,
@@ -9,22 +13,24 @@ export async function GET(
 ) {
   try {
     const { holdToken } = await context.params;
-    const now = new Date();
-    const holds = await prisma.seatHold.findMany({
-      where: { holdToken, expiresAt: { gt: now } },
-      select: { seatId: true, eventId: true, expiresAt: true },
-    });
+    purgeExpiredMemoryHolds();
 
-    if (holds.length === 0) {
+    const store = getMemoryStore();
+    const memHold = store.holdsByToken.get(holdToken);
+    const cookieHold = await readCookieHold();
+    const hold =
+      memHold ?? (cookieHold?.holdToken === holdToken ? cookieHold : null);
+
+    if (!hold || new Date(hold.expiresAt).getTime() <= Date.now()) {
       return NextResponse.json({ active: false, seatIds: [] }, { status: 404 });
     }
 
     return NextResponse.json({
       active: true,
-      holdToken,
-      eventId: holds[0].eventId,
-      seatIds: holds.map((h) => h.seatId),
-      expiresAt: holds[0].expiresAt.toISOString(),
+      holdToken: hold.holdToken,
+      eventId: hold.eventId,
+      seatIds: hold.seatIds,
+      expiresAt: hold.expiresAt,
     });
   } catch (error) {
     console.error("GET /api/holds/[holdToken] failed:", error);

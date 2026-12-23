@@ -1,37 +1,52 @@
-import { betterAuth } from "better-auth";
-import { prismaAdapter } from "better-auth/adapters/prisma";
-import { nextCookies } from "better-auth/next-js";
-import { headers } from "next/headers";
-import { prisma } from "@/lib/prisma";
+import crypto from "crypto";
+import { cookies } from "next/headers";
+import { signPayload, verifyPayload } from "@/lib/store/runtime-store";
 
-export const auth = betterAuth({
-  database: prismaAdapter(prisma, {
-    provider: "postgresql",
-  }),
-  secret:
-    process.env.BETTER_AUTH_SECRET ||
-    "sightline-fallback-dev-secret-change-in-production-32chars",
-  baseURL: process.env.BETTER_AUTH_URL || "http://localhost:3000",
-  trustedOrigins: [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    ...(process.env.BETTER_AUTH_URL ? [process.env.BETTER_AUTH_URL] : []),
-  ],
-  emailAndPassword: {
-    enabled: true,
-    minPasswordLength: 6,
-    autoSignIn: true,
-  },
-  plugins: [nextCookies()],
-});
+export interface SessionUser {
+  id: string;
+  name: string;
+  email: string;
+}
 
-export async function getServerSession() {
+export interface AppSession {
+  user: SessionUser;
+}
+
+const SESSION_COOKIE = "sightline_session";
+
+export function makeUserIdFromEmail(email: string): string {
+  const hash = crypto
+    .createHash("sha256")
+    .update(email.trim().toLowerCase())
+    .digest("hex")
+    .slice(0, 16);
+  return `usr_${hash}`;
+}
+
+export async function getServerSession(): Promise<AppSession | null> {
   try {
-    const session = await auth.api.getSession({
-      headers: await headers(),
-    });
-    return session;
+    const cookieStore = await cookies();
+    const raw = cookieStore.get(SESSION_COOKIE)?.value;
+    const user = verifyPayload<SessionUser>(raw);
+    if (!user?.id || !user?.email) return null;
+    return { user };
   } catch {
     return null;
   }
+}
+
+export async function setServerSession(user: SessionUser): Promise<void> {
+  const cookieStore = await cookies();
+  cookieStore.set(SESSION_COOKIE, signPayload(user), {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 60 * 60 * 24 * 14,
+  });
+}
+
+export async function clearServerSession(): Promise<void> {
+  const cookieStore = await cookies();
+  cookieStore.delete(SESSION_COOKIE);
 }

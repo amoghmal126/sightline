@@ -1,8 +1,17 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { getServerSession } from "@/lib/auth";
-import { prisma } from "@/lib/prisma";
+import { getCatalog } from "@/lib/store/catalog";
+import {
+  getMemoryStore,
+  getSoldSeatIdsForEvent,
+  purgeExpiredMemoryHolds,
+  readCookieHold,
+  saveOrderToRuntimeAndCookie,
+  writeCookieHold,
+  type StoredOrderRecord,
+} from "@/lib/store/runtime-store";
 import { calculateOrderPricing } from "@/lib/booking/pricing";
 import { getPaymentProcessor, type MockDemoOutcome } from "@/lib/payments";
 import { sendTicketConfirmationEmail } from "@/lib/email";
@@ -39,22 +48,22 @@ export async function POST(request: NextRequest) {
     const { eventId, holdToken, customerEmail, customerName, cardLast4, demoOutcome } =
       parsed.data;
 
-    const now = new Date();
+    purgeExpiredMemoryHolds();
+    const store = getMemoryStore();
 
-    // 1. Verify active, unexpired holds owned by this user
-    const activeHolds = await prisma.seatHold.findMany({
-      where: {
-        eventId,
-        holdToken,
-        userId: session.user.id,
-        expiresAt: { gt: now },
-      },
-      include: {
-        seat: true,
-      },
-    });
+    // Look up active hold in memory OR signed cookie fallback (works cleanly across Vercel serverless instances)
+    const memHold = store.holdsByToken.get(holdToken);
+    const cookieHold = await readCookieHold();
+    const activeHold =
+      memHold ??
+      (cookieHold && cookieHold.holdToken === holdToken ? cookieHold : null);
 
-    if (activeHolds.length === 0) {
+    if (
+      !activeHold ||
+      activeHold.eventId !== eventId ||
+      activeHold.userId !== session.user.id ||
+      new Date(activeHold.expiresAt).getTime() <= Date.now()
+    ) {
       return NextResponse.json(
         {
           error: "Your 10-minute seat hold has expired. Please re-select your seats.",
@@ -64,34 +73,43 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Load event & authoritative pricing tiers
-    const event = await prisma.event.findUnique({
-      where: { id: eventId },
-      include: {
-        venue: true,
-        pricingTiers: true,
-      },
-    });
-
-    if (!event) {
+    const catalog = getCatalog();
+    const event = catalog.eventsById.get(eventId);
+    const venue = event ? catalog.venuesById.get(event.venueId) : null;
+    if (!event || !venue) {
       return NextResponse.json({ error: "Event not found." }, { status: 404 });
     }
 
+    const seatMap = new Map(venue.seats.map((s) => [s.id, s]));
     const tierMap = new Map(event.pricingTiers.map((t) => [t.tierKey, t]));
-    const pricedItems = activeHolds.map((hold) => {
-      const tier = tierMap.get(hold.seat.tierKey);
+    const alreadySold = await getSoldSeatIdsForEvent(event.id);
+
+    for (const sid of activeHold.seatIds) {
+      if (event.initialSoldSeatIds.has(sid) || alreadySold.has(sid)) {
+        return NextResponse.json(
+          {
+            error: "One of your seats is no longer available.",
+            code: "SEAT_CONFLICT",
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    const pricedItems = activeHold.seatIds.map((seatId) => {
+      const seat = seatMap.get(seatId)!;
+      const tier = tierMap.get(seat.tierKey);
       return {
-        seatId: hold.seatId,
-        seat: hold.seat,
+        seatId,
         priceCents: tier?.priceCents ?? 9900,
-        tierLabel: tier?.label ?? hold.seat.tierKey,
+        tierLabel: tier?.label ?? seat.tierKey,
       };
     });
 
     const pricing = calculateOrderPricing(pricedItems.map((i) => i.priceCents));
     const bookingRef = generateBookingRef();
 
-    // 3. Execute payment via PaymentProcessor adapter pattern
+    // Execute payment via PaymentProcessor adapter pattern
     const processor = getPaymentProcessor();
     const chargeResult = await processor.charge(pricing.totalCents, "USD", bookingRef, {
       eventTitle: event.title,
@@ -101,11 +119,9 @@ export async function POST(request: NextRequest) {
     });
 
     if (!chargeResult.success) {
-      // If simulating Hold Expired, release the hold cleanly in PostgreSQL too
       if (chargeResult.errorCode === "HOLD_EXPIRED") {
-        await prisma.seatHold.deleteMany({
-          where: { holdToken, userId: session.user.id },
-        });
+        store.holdsByToken.delete(holdToken);
+        await writeCookieHold(null);
       }
 
       return NextResponse.json(
@@ -118,69 +134,47 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 4. Atomically commit CONFIRMED Order + Tickets and remove consumed holds
-    const committedOrder = await prisma.$transaction(async (tx) => {
-      // Re-verify holds still exist and haven't expired during the 1.5s gateway latency
-      const verifiedHolds = await tx.seatHold.findMany({
-        where: {
-          eventId,
-          holdToken,
-          userId: session.user.id,
-          expiresAt: { gt: new Date() },
-        },
-      });
+    const committedOrder: StoredOrderRecord = {
+      id: `ord_${crypto.randomBytes(6).toString("hex")}`,
+      bookingRef,
+      userId: session.user.id,
+      eventId: event.id,
+      eventSlug: event.slug,
+      status: "CONFIRMED",
+      subtotalCents: pricing.subtotalCents,
+      serviceFeeCents: pricing.serviceFeeCents,
+      totalCents: pricing.totalCents,
+      currency: "USD",
+      paymentProvider: chargeResult.provider,
+      transactionId: chargeResult.transactionId,
+      customerEmail,
+      customerName,
+      emailSentAt: null,
+      createdAt: new Date().toISOString(),
+      tickets: pricedItems.map((item) => ({
+        id: `tkt_${crypto.randomBytes(5).toString("hex")}`,
+        ticketCode: generateTicketCode(),
+        seatId: item.seatId,
+        priceCents: item.priceCents,
+        tierLabel: item.tierLabel,
+        status: "VALID",
+      })),
+    };
 
-      if (verifiedHolds.length !== activeHolds.length) {
-        throw new Error("HOLD_EXPIRED_MID_CHARGE");
-      }
+    // Persist order in runtime memory + signed HTTP-only cookie and release hold
+    await saveOrderToRuntimeAndCookie(committedOrder);
+    store.holdsByToken.delete(holdToken);
+    await writeCookieHold(null);
 
-      const order = await tx.order.create({
-        data: {
-          bookingRef,
-          userId: session.user.id,
-          eventId: event.id,
-          status: "CONFIRMED",
-          subtotalCents: pricing.subtotalCents,
-          serviceFeeCents: pricing.serviceFeeCents,
-          totalCents: pricing.totalCents,
-          currency: "USD",
-          paymentProvider: chargeResult.provider,
-          transactionId: chargeResult.transactionId,
-          customerEmail,
-          customerName,
-          tickets: {
-            create: pricedItems.map((item) => ({
-              ticketCode: generateTicketCode(),
-              eventId: event.id,
-              seatId: item.seatId,
-              priceCents: item.priceCents,
-              tierLabel: item.tierLabel,
-              status: "VALID",
-            })),
-          },
-        },
-        include: {
-          tickets: {
-            include: { seat: true },
-          },
-        },
-      });
-
-      // Consume the temporary seat holds
-      await tx.seatHold.deleteMany({
-        where: { holdToken, userId: session.user.id },
-      });
-
-      return order;
-    });
-
-    // 5. Trigger real confirmation email with QR code via Resend + React Email
+    // Trigger Resend + React Email confirmation (graceful preview fallback if RESEND_API_KEY unset)
     let emailDispatch: { sent: boolean; mode: string; warning?: string } = {
       sent: false,
       mode: "preview",
     };
     try {
-      const emailResult = await sendTicketConfirmationEmail(committedOrder.bookingRef);
+      const emailResult = await sendTicketConfirmationEmail(committedOrder.bookingRef, {
+        userId: session.user.id,
+      });
       emailDispatch = {
         sent: emailResult.sent,
         mode: emailResult.mode,
@@ -206,27 +200,6 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
   } catch (error) {
-    if (error instanceof Error && error.message === "HOLD_EXPIRED_MID_CHARGE") {
-      return NextResponse.json(
-        {
-          error: "Your seat hold expired during payment processing. Please try again.",
-          code: "HOLD_EXPIRED",
-        },
-        { status: 410 }
-      );
-    }
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      return NextResponse.json(
-        {
-          error: "Database double-booking protection prevented a duplicate seat reservation.",
-          code: "SEAT_CONFLICT",
-        },
-        { status: 409 }
-      );
-    }
     console.error("POST /api/checkout failed:", error);
     return NextResponse.json(
       { error: "Checkout failed unexpectedly. Please try again." },

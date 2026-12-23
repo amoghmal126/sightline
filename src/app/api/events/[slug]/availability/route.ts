@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { getCatalog } from "@/lib/store/catalog";
+import {
+  getActiveHoldsForEvent,
+  getSoldSeatIdsForEvent,
+} from "@/lib/store/runtime-store";
 import type { SeatAvailabilityStatus } from "@/types/booking";
 
 export async function GET(
@@ -9,47 +13,45 @@ export async function GET(
   try {
     const { slug } = await context.params;
     const holdToken = request.nextUrl.searchParams.get("holdToken");
-    const now = new Date();
-
-    const event = await prisma.event.findUnique({
-      where: { slug },
-      select: {
-        id: true,
-        tickets: {
-          where: { status: { not: "CANCELLED" } },
-          select: { seatId: true },
-        },
-        seatHolds: {
-          where: { expiresAt: { gt: now } },
-          select: { seatId: true, holdToken: true, expiresAt: true },
-        },
-      },
-    });
+    const catalog = getCatalog();
+    const event = catalog.eventsBySlug.get(slug);
 
     if (!event) {
       return NextResponse.json({ error: "Event not found" }, { status: 404 });
     }
+
+    const dynamicSold = await getSoldSeatIdsForEvent(event.id);
+    const dynamicHolds = await getActiveHoldsForEvent(event.id);
 
     const statuses: Record<
       string,
       { status: SeatAvailabilityStatus; holdExpiresAt?: string | null }
     > = {};
 
-    for (const hold of event.seatHolds) {
-      const isMine = Boolean(holdToken && hold.holdToken === holdToken);
-      statuses[hold.seatId] = {
-        status: isMine ? "HELD_BY_ME" : "HELD_BY_OTHER",
-        holdExpiresAt: hold.expiresAt.toISOString(),
-      };
+    for (const sid of event.initialOtherHeldSeatIds) {
+      statuses[sid] = { status: "HELD_BY_OTHER" };
     }
 
-    for (const ticket of event.tickets) {
-      statuses[ticket.seatId] = { status: "SOLD" };
+    for (const hold of dynamicHolds) {
+      const isMine = Boolean(holdToken && hold.holdToken === holdToken);
+      for (const sid of hold.seatIds) {
+        statuses[sid] = {
+          status: isMine ? "HELD_BY_ME" : "HELD_BY_OTHER",
+          holdExpiresAt: hold.expiresAt,
+        };
+      }
+    }
+
+    for (const sid of event.initialSoldSeatIds) {
+      statuses[sid] = { status: "SOLD" };
+    }
+    for (const sid of dynamicSold) {
+      statuses[sid] = { status: "SOLD" };
     }
 
     return NextResponse.json({
       eventId: event.id,
-      updatedAt: now.toISOString(),
+      updatedAt: new Date().toISOString(),
       statuses,
     });
   } catch (error) {

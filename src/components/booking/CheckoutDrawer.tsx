@@ -518,7 +518,7 @@ export function CheckoutDrawer({
                 </Button>
                 <p className="mt-2.5 flex items-center justify-center gap-1.5 text-[11px] text-zinc-500">
                   <ShieldCheck className="h-3.5 w-3.5 text-emerald-400/80" />
-                  Atomic PostgreSQL lock · Real QR confirmation email on completion
+                  10-minute seat lock · Real QR confirmation email on completion
                   <CheckCircle2 className="h-3 w-3 text-sky-400/80" />
                 </p>
               </div>

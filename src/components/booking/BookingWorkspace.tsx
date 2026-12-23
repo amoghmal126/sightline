@@ -142,7 +142,7 @@ export function BookingWorkspace({ initialEvent }: BookingWorkspaceProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [cameraCommand.mode, handleExitFirstPerson]);
 
-  // Periodically refresh live seat availability from PostgreSQL
+  // Periodically refresh live seat availability
   const refreshAvailability = useCallback(
     async (holdToken?: string | null) => {
       try {
@@ -245,7 +245,7 @@ export function BookingWorkspace({ initialEvent }: BookingWorkspaceProps) {
     setErrorMessage(null);
   }, []);
 
-  // Acquire 10-minute seat hold in PostgreSQL and slide open Mock Checkout Drawer
+  // Acquire 10-minute seat hold and slide open Mock Checkout Drawer
   const lockSeatsAndOpenCheckout = useCallback(async () => {
     if (selectedSeatIds.size === 0) return;
 

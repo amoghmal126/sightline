@@ -1,69 +1,52 @@
-import { prisma } from "@/lib/prisma";
+import { getCatalog } from "@/lib/store/catalog";
+import {
+  findOrderByBookingRef,
+  getAllOrdersForViewer,
+  type StoredOrderRecord,
+} from "@/lib/store/runtime-store";
 import { generateTicketQrDataUrl } from "@/lib/qr";
 import type { OrderDetailDTO } from "@/types/booking";
 
-async function hydrateOrderWithQr(
-  order: {
-    id: string;
-    bookingRef: string;
-    status: string;
-    subtotalCents: number;
-    serviceFeeCents: number;
-    totalCents: number;
-    currency: string;
-    paymentProvider: string;
-    transactionId: string | null;
-    customerEmail: string;
-    customerName: string;
-    emailSentAt: Date | null;
-    createdAt: Date;
-    event: {
-      id: string;
-      slug: string;
-      title: string;
-      subtitle: string;
-      category: OrderDetailDTO["event"]["category"];
-      artistOrHost: string;
-      accentColor: string;
-      startsAt: Date;
-      endsAt: Date;
-      doorsOpenAt: Date | null;
-      venue: {
-        name: string;
-        city: string;
-        address: string;
-        type: OrderDetailDTO["event"]["venue"]["type"];
-      };
-    };
-    tickets: Array<{
-      id: string;
-      ticketCode: string;
-      priceCents: number;
-      tierLabel: string;
-      status: string;
-      seat: {
-        section: string;
-        row: string;
-        number: number;
-        label: string;
-        seatType: OrderDetailDTO["tickets"][number]["seat"]["seatType"];
-        capacity: number;
-      };
-    }>;
-  }
-): Promise<OrderDetailDTO> {
+async function hydrateOrderWithQr(order: StoredOrderRecord): Promise<OrderDetailDTO | null> {
+  const catalog = getCatalog();
+  const event = catalog.eventsById.get(order.eventId);
+  if (!event) return null;
+  const venue = catalog.venuesById.get(event.venueId);
+  if (!venue) return null;
+
+  const seatMap = new Map(venue.seats.map((s) => [s.id, s]));
+
   const hydratedTickets = await Promise.all(
     order.tickets.map(async (t) => {
+      const seat = seatMap.get(t.seatId);
+      const seatInfo = seat
+        ? {
+            section: seat.section,
+            row: seat.row,
+            number: seat.number,
+            label: seat.label,
+            seatType: seat.seatType,
+            capacity: seat.capacity,
+          }
+        : {
+            section: "General",
+            row: "A",
+            number: 1,
+            label: t.seatId,
+            seatType: "STANDARD" as const,
+            capacity: 1,
+          };
+
       const qrDataUrl = await generateTicketQrDataUrl({
         platform: "SIGHTLINE",
         bookingRef: order.bookingRef,
         ticketCode: t.ticketCode,
-        eventTitle: order.event.title,
-        venueName: order.event.venue.name,
-        seatLabel: t.seat.label,
-        section: t.seat.section,
-        row: t.seat.row,
-        startsAt: order.event.startsAt.toISOString(),
+        eventTitle: event.title,
+        venueName: venue.name,
+        seatLabel: seatInfo.label,
+        section: seatInfo.section,
+        row: seatInfo.row,
+        startsAt: event.startsAt,
       });
 
       return {
@@ -73,7 +56,7 @@ async function hydrateOrderWithQr(
         tierLabel: t.tierLabel,
         status: t.status,
         qrDataUrl,
-        seat: t.seat,
+        seat: seatInfo,
       };
     })
   );
@@ -90,20 +73,25 @@ async function hydrateOrderWithQr(
     transactionId: order.transactionId,
     customerEmail: order.customerEmail,
     customerName: order.customerName,
-    emailSentAt: order.emailSentAt?.toISOString() ?? null,
-    createdAt: order.createdAt.toISOString(),
+    emailSentAt: order.emailSentAt,
+    createdAt: order.createdAt,
     event: {
-      id: order.event.id,
-      slug: order.event.slug,
-      title: order.event.title,
-      subtitle: order.event.subtitle,
-      category: order.event.category,
-      artistOrHost: order.event.artistOrHost,
-      accentColor: order.event.accentColor,
-      startsAt: order.event.startsAt.toISOString(),
-      endsAt: order.event.endsAt.toISOString(),
-      doorsOpenAt: order.event.doorsOpenAt?.toISOString() ?? null,
-      venue: order.event.venue,
+      id: event.id,
+      slug: event.slug,
+      title: event.title,
+      subtitle: event.subtitle,
+      category: event.category,
+      artistOrHost: event.artistOrHost,
+      accentColor: event.accentColor,
+      startsAt: event.startsAt,
+      endsAt: event.endsAt,
+      doorsOpenAt: event.doorsOpenAt,
+      venue: {
+        name: venue.name,
+        city: venue.city,
+        address: venue.address,
+        type: venue.type,
+      },
     },
     tickets: hydratedTickets,
   };
@@ -113,41 +101,7 @@ export async function getOrderDetailByBookingRef(
   bookingRef: string,
   userId?: string
 ): Promise<OrderDetailDTO | null> {
-  const order = await prisma.order.findFirst({
-    where: {
-      bookingRef,
-      ...(userId ? { userId } : {}),
-    },
-    include: {
-      event: {
-        include: {
-          venue: {
-            select: { name: true, city: true, address: true, type: true },
-          },
-        },
-      },
-      tickets: {
-        include: {
-          seat: {
-            select: {
-              section: true,
-              row: true,
-              number: true,
-              label: true,
-              seatType: true,
-              capacity: true,
-            },
-          },
-        },
-        orderBy: [
-          { seat: { section: "asc" } },
-          { seat: { row: "asc" } },
-          { seat: { number: "asc" } },
-        ],
-      },
-    },
-  });
-
+  const order = await findOrderByBookingRef(bookingRef, userId);
   if (!order) return null;
   return hydrateOrderWithQr(order);
 }
@@ -155,41 +109,7 @@ export async function getOrderDetailByBookingRef(
 export async function getUserOrdersWithTickets(
   userId: string
 ): Promise<OrderDetailDTO[]> {
-  const orders = await prisma.order.findMany({
-    where: {
-      userId,
-      status: "CONFIRMED",
-    },
-    include: {
-      event: {
-        include: {
-          venue: {
-            select: { name: true, city: true, address: true, type: true },
-          },
-        },
-      },
-      tickets: {
-        include: {
-          seat: {
-            select: {
-              section: true,
-              row: true,
-              number: true,
-              label: true,
-              seatType: true,
-              capacity: true,
-            },
-          },
-        },
-        orderBy: [
-          { seat: { section: "asc" } },
-          { seat: { row: "asc" } },
-          { seat: { number: "asc" } },
-        ],
-      },
-    },
-    orderBy: { createdAt: "desc" },
-  });
-
-  return Promise.all(orders.map(hydrateOrderWithQr));
+  const orders = await getAllOrdersForViewer(userId);
+  const hydrated = await Promise.all(orders.map(hydrateOrderWithQr));
+  return hydrated.filter((o): o is OrderDetailDTO => o !== null);
 }

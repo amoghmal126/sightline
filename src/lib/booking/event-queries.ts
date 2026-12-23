@@ -1,141 +1,121 @@
-import { prisma } from "@/lib/prisma";
+import { getCatalog } from "@/lib/store/catalog";
+import {
+  getActiveHoldsForEvent,
+  getSoldSeatIdsForEvent,
+} from "@/lib/store/runtime-store";
 import type {
   EventCategory,
   EventDetailDTO,
   EventSummaryDTO,
   SeatAvailabilityStatus,
   SeatDTO,
-  VenueMetadata,
 } from "@/types/booking";
 
-export async function getPublishedEvents(category?: EventCategory): Promise<EventSummaryDTO[]> {
-  const now = new Date();
+export async function getPublishedEvents(
+  category?: EventCategory
+): Promise<EventSummaryDTO[]> {
+  const catalog = getCatalog();
+  const filtered = category
+    ? catalog.events.filter((e) => e.category === category)
+    : catalog.events;
 
-  const events = await prisma.event.findMany({
-    where: {
-      status: "PUBLISHED",
-      ...(category ? { category } : {}),
-    },
-    include: {
-      venue: {
-        select: {
-          id: true,
-          slug: true,
-          name: true,
-          city: true,
-          type: true,
-          capacity: true,
-          _count: { select: { seats: true } },
+  return Promise.all(
+    filtered.map(async (ev) => {
+      const venue = catalog.venuesById.get(ev.venueId)!;
+      const dynamicSold = await getSoldSeatIdsForEvent(ev.id);
+      const dynamicHolds = await getActiveHoldsForEvent(ev.id);
+
+      const unavailableIds = new Set<string>([
+        ...ev.initialSoldSeatIds,
+        ...ev.initialOtherHeldSeatIds,
+        ...dynamicSold,
+      ]);
+      for (const h of dynamicHolds) {
+        for (const sid of h.seatIds) unavailableIds.add(sid);
+      }
+
+      const prices = ev.pricingTiers.map((t) => t.priceCents);
+      const minPriceCents = prices.length ? Math.min(...prices) : 0;
+      const maxPriceCents = prices.length ? Math.max(...prices) : 0;
+      const totalSeats = venue.seats.length;
+      const availableCount = Math.max(0, totalSeats - unavailableIds.size);
+
+      return {
+        id: ev.id,
+        slug: ev.slug,
+        title: ev.title,
+        subtitle: ev.subtitle,
+        category: ev.category,
+        artistOrHost: ev.artistOrHost,
+        description: ev.description,
+        accentColor: ev.accentColor,
+        coverImage: ev.coverImage,
+        startsAt: ev.startsAt,
+        endsAt: ev.endsAt,
+        doorsOpenAt: ev.doorsOpenAt,
+        status: ev.status,
+        featured: ev.featured,
+        venue: {
+          id: venue.id,
+          slug: venue.slug,
+          name: venue.name,
+          city: venue.city,
+          type: venue.type,
+          capacity: venue.capacity,
         },
-      },
-      pricingTiers: true,
-      _count: {
-        select: {
-          tickets: true,
-        },
-      },
-      seatHolds: {
-        where: { expiresAt: { gt: now } },
-        select: { id: true },
-      },
-    },
-    orderBy: [{ featured: "desc" }, { startsAt: "asc" }],
-  });
-
-  return events.map((ev) => {
-    const prices = ev.pricingTiers.map((t) => t.priceCents);
-    const minPriceCents = prices.length ? Math.min(...prices) : 0;
-    const maxPriceCents = prices.length ? Math.max(...prices) : 0;
-    const totalSeats = ev.venue._count.seats;
-    const unavailable = ev._count.tickets + ev.seatHolds.length;
-    const availableCount = Math.max(0, totalSeats - unavailable);
-
-    return {
-      id: ev.id,
-      slug: ev.slug,
-      title: ev.title,
-      subtitle: ev.subtitle,
-      category: ev.category,
-      artistOrHost: ev.artistOrHost,
-      description: ev.description,
-      accentColor: ev.accentColor,
-      coverImage: ev.coverImage,
-      startsAt: ev.startsAt.toISOString(),
-      endsAt: ev.endsAt.toISOString(),
-      doorsOpenAt: ev.doorsOpenAt?.toISOString() ?? null,
-      status: ev.status,
-      featured: ev.featured,
-      venue: {
-        id: ev.venue.id,
-        slug: ev.venue.slug,
-        name: ev.venue.name,
-        city: ev.venue.city,
-        type: ev.venue.type,
-        capacity: ev.venue.capacity,
-      },
-      minPriceCents,
-      maxPriceCents,
-      availableCount,
-      totalSeats,
-    };
-  });
+        minPriceCents,
+        maxPriceCents,
+        availableCount,
+        totalSeats,
+      };
+    })
+  );
 }
 
 export async function getEventDetailBySlug(
   slug: string,
   options?: { holdToken?: string | null; userId?: string | null }
 ): Promise<EventDetailDTO | null> {
-  const now = new Date();
-
-  const event = await prisma.event.findUnique({
-    where: { slug },
-    include: {
-      venue: {
-        include: {
-          seats: {
-            orderBy: [{ section: "asc" }, { row: "asc" }, { number: "asc" }],
-          },
-        },
-      },
-      pricingTiers: {
-        orderBy: { priceCents: "desc" },
-      },
-      tickets: {
-        where: { status: { not: "CANCELLED" } },
-        select: { seatId: true },
-      },
-      seatHolds: {
-        where: { expiresAt: { gt: now } },
-        select: { seatId: true, holdToken: true, userId: true, expiresAt: true },
-      },
-    },
-  });
-
+  const catalog = getCatalog();
+  const event = catalog.eventsBySlug.get(slug);
   if (!event) return null;
 
-  // Opportunistically clean up expired holds in the background
-  await prisma.seatHold
-    .deleteMany({
-      where: { eventId: event.id, expiresAt: { lte: now } },
-    })
-    .catch(() => {});
+  const venue = catalog.venuesById.get(event.venueId);
+  if (!venue) return null;
+
+  const dynamicSold = await getSoldSeatIdsForEvent(event.id);
+  const dynamicHolds = await getActiveHoldsForEvent(event.id);
 
   const tierMap = new Map(event.pricingTiers.map((t) => [t.tierKey, t]));
-  const soldSeatIds = new Set(event.tickets.map((t) => t.seatId));
-  const holdMap = new Map(event.seatHolds.map((h) => [h.seatId, h]));
+  const holdBySeat = new Map<
+    string,
+    { holdToken: string; userId: string; expiresAt: string }
+  >();
 
-  const seats: SeatDTO[] = event.venue.seats.map((s) => {
+  for (const hold of dynamicHolds) {
+    for (const sid of hold.seatIds) {
+      holdBySeat.set(sid, {
+        holdToken: hold.holdToken,
+        userId: hold.userId,
+        expiresAt: hold.expiresAt,
+      });
+    }
+  }
+
+  const seats: SeatDTO[] = venue.seats.map((s) => {
     const tier = tierMap.get(s.tierKey);
-    const hold = holdMap.get(s.id);
+    const hold = holdBySeat.get(s.id);
     let status: SeatAvailabilityStatus = "AVAILABLE";
 
-    if (soldSeatIds.has(s.id)) {
+    if (event.initialSoldSeatIds.has(s.id) || dynamicSold.has(s.id)) {
       status = "SOLD";
     } else if (hold) {
       const ownedByViewer =
         (options?.holdToken && hold.holdToken === options.holdToken) ||
         (options?.userId && hold.userId === options.userId);
       status = ownedByViewer ? "HELD_BY_ME" : "HELD_BY_OTHER";
+    } else if (event.initialOtherHeldSeatIds.has(s.id)) {
+      status = "HELD_BY_OTHER";
     }
 
     return {
@@ -161,7 +141,7 @@ export async function getEventDetailBySlug(
       mapX: s.mapX,
       mapY: s.mapY,
       status,
-      holdExpiresAt: hold?.expiresAt.toISOString() ?? null,
+      holdExpiresAt: hold?.expiresAt ?? null,
     };
   });
 
@@ -178,39 +158,33 @@ export async function getEventDetailBySlug(
     description: event.description,
     accentColor: event.accentColor,
     coverImage: event.coverImage,
-    startsAt: event.startsAt.toISOString(),
-    endsAt: event.endsAt.toISOString(),
-    doorsOpenAt: event.doorsOpenAt?.toISOString() ?? null,
+    startsAt: event.startsAt,
+    endsAt: event.endsAt,
+    doorsOpenAt: event.doorsOpenAt,
     status: event.status,
     featured: event.featured,
     minPriceCents: prices.length ? Math.min(...prices) : 0,
     maxPriceCents: prices.length ? Math.max(...prices) : 0,
     availableCount,
     totalSeats: seats.length,
-    pricingTiers: event.pricingTiers.map((t) => ({
-      id: t.id,
-      tierKey: t.tierKey,
-      label: t.label,
-      priceCents: t.priceCents,
-      colorHex: t.colorHex,
-    })),
+    pricingTiers: event.pricingTiers,
     venue: {
-      id: event.venue.id,
-      slug: event.venue.slug,
-      name: event.venue.name,
-      tagline: event.venue.tagline,
-      city: event.venue.city,
-      address: event.venue.address,
-      type: event.venue.type,
-      capacity: event.venue.capacity,
-      glbUrl: event.venue.glbUrl,
-      overviewCamX: event.venue.overviewCamX,
-      overviewCamY: event.venue.overviewCamY,
-      overviewCamZ: event.venue.overviewCamZ,
-      focalPointX: event.venue.focalPointX,
-      focalPointY: event.venue.focalPointY,
-      focalPointZ: event.venue.focalPointZ,
-      metadata: (event.venue.metadata as unknown as VenueMetadata) ?? null,
+      id: venue.id,
+      slug: venue.slug,
+      name: venue.name,
+      tagline: venue.tagline,
+      city: venue.city,
+      address: venue.address,
+      type: venue.type,
+      capacity: venue.capacity,
+      glbUrl: venue.glbUrl,
+      overviewCamX: venue.overviewCamX,
+      overviewCamY: venue.overviewCamY,
+      overviewCamZ: venue.overviewCamZ,
+      focalPointX: venue.focalPointX,
+      focalPointY: venue.focalPointY,
+      focalPointZ: venue.focalPointZ,
+      metadata: venue.metadata,
     },
     seats,
   };

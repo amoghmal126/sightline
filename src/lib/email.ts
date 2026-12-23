@@ -1,7 +1,11 @@
 import * as React from "react";
 import { Resend } from "resend";
 import { render } from "@react-email/render";
-import { prisma } from "@/lib/prisma";
+import { getCatalog } from "@/lib/store/catalog";
+import {
+  findOrderByBookingRef,
+  saveOrderToRuntimeAndCookie,
+} from "@/lib/store/runtime-store";
 import {
   generateTicketQrBuffer,
   generateTicketQrDataUrl,
@@ -24,60 +28,56 @@ export interface EmailDispatchResult {
 
 export async function sendTicketConfirmationEmail(
   bookingRef: string,
-  options?: { includePreviewHtml?: boolean }
+  options?: { includePreviewHtml?: boolean; userId?: string }
 ): Promise<EmailDispatchResult> {
-  const order = await prisma.order.findUnique({
-    where: { bookingRef },
-    include: {
-      event: {
-        include: { venue: true },
-      },
-      tickets: {
-        include: { seat: true },
-        orderBy: [{ seat: { section: "asc" } }, { seat: { row: "asc" } }, { seat: { number: "asc" } }],
-      },
-    },
-  });
-
+  const order = await findOrderByBookingRef(bookingRef, options?.userId);
   if (!order) {
     throw new Error(`Order ${bookingRef} not found`);
   }
 
+  const catalog = getCatalog();
+  const event = catalog.eventsById.get(order.eventId);
+  const venue = event ? catalog.venuesById.get(event.venueId) : null;
+  if (!event || !venue) {
+    throw new Error(`Event or venue for order ${bookingRef} not found`);
+  }
+
+  const seatMap = new Map(venue.seats.map((s) => [s.id, s]));
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
   const ticketsUrl = `${appUrl}/tickets/${encodeURIComponent(order.bookingRef)}`;
-  const isDining = order.event.venue.type === "FINE_DINING";
+  const isDining = venue.type === "FINE_DINING";
 
   const payloads = order.tickets.map((t) => {
+    const seat = seatMap.get(t.seatId);
     const payload: TicketQrPayload = {
       platform: "SIGHTLINE",
       bookingRef: order.bookingRef,
       ticketCode: t.ticketCode,
-      eventTitle: order.event.title,
-      venueName: order.event.venue.name,
-      seatLabel: t.seat.label,
-      section: t.seat.section,
-      row: t.seat.row,
-      startsAt: order.event.startsAt.toISOString(),
+      eventTitle: event.title,
+      venueName: venue.name,
+      seatLabel: seat?.label ?? t.seatId,
+      section: seat?.section ?? "General",
+      row: seat?.row ?? "A",
+      startsAt: event.startsAt,
     };
-    return { ticket: t, payload };
+    return { ticket: t, seat, payload };
   });
 
   const apiKey = process.env.RESEND_API_KEY?.trim();
 
-  // Build preview HTML (uses data URLs so browsers render QR codes inside modal preview)
   const buildEmailElement = (items: EmailTicketItem[]) =>
     React.createElement(TicketConfirmationEmail, {
       customerName: order.customerName,
       bookingRef: order.bookingRef,
-      eventTitle: order.event.title,
-      eventSubtitle: order.event.subtitle,
-      venueName: order.event.venue.name,
-      venueAddress: order.event.venue.address,
-      venueCity: order.event.venue.city,
-      eventDate: formatEventDate(order.event.startsAt),
-      eventTime: formatEventTime(order.event.startsAt),
-      doorsTime: order.event.doorsOpenAt ? formatEventTime(order.event.doorsOpenAt) : null,
-      accentColor: order.event.accentColor,
+      eventTitle: event.title,
+      eventSubtitle: event.subtitle,
+      venueName: venue.name,
+      venueAddress: venue.address,
+      venueCity: venue.city,
+      eventDate: formatEventDate(event.startsAt),
+      eventTime: formatEventTime(event.startsAt),
+      doorsTime: event.doorsOpenAt ? formatEventTime(event.doorsOpenAt) : null,
+      accentColor: event.accentColor,
       isDining,
       totalFormatted: formatCents(order.totalCents, order.currency),
       paymentProvider: order.paymentProvider,
@@ -85,18 +85,17 @@ export async function sendTicketConfirmationEmail(
       tickets: items,
     });
 
-  // Preview mode fallback when RESEND_API_KEY is not yet configured in .env
   if (!apiKey) {
     const previewItems: EmailTicketItem[] = await Promise.all(
-      payloads.map(async ({ ticket, payload }) => ({
+      payloads.map(async ({ ticket, seat, payload }) => ({
         ticketCode: ticket.ticketCode,
-        section: ticket.seat.section,
-        row: ticket.seat.row,
-        seatLabel: ticket.seat.label,
+        section: seat?.section ?? "General",
+        row: seat?.row ?? "A",
+        seatLabel: seat?.label ?? ticket.seatId,
         tierLabel: ticket.tierLabel,
         priceFormatted: formatCents(ticket.priceCents, order.currency),
         qrSrc: await generateTicketQrDataUrl(payload),
-        capacity: ticket.seat.capacity,
+        capacity: seat?.capacity ?? 1,
       }))
     );
 
@@ -107,11 +106,10 @@ export async function sendTicketConfirmationEmail(
       recipient: order.customerEmail,
       previewHtml,
       warning:
-        "RESEND_API_KEY is not configured in .env yet. Rendered local email preview instead.",
+        "RESEND_API_KEY is not configured yet. Showing the full rendered React Email ticket preview.",
     };
   }
 
-  // Real Resend delivery using inline CID PNG QR attachments (renders cleanly in Gmail/Apple Mail/Outlook)
   const attachments: Array<{
     filename: string;
     content: Buffer;
@@ -119,7 +117,7 @@ export async function sendTicketConfirmationEmail(
   }> = [];
 
   const cidItems: EmailTicketItem[] = await Promise.all(
-    payloads.map(async ({ ticket, payload }) => {
+    payloads.map(async ({ ticket, seat, payload }) => {
       const contentId = `qr-${ticket.ticketCode.toLowerCase()}`;
       const pngBuffer = await generateTicketQrBuffer(payload);
       attachments.push({
@@ -130,13 +128,13 @@ export async function sendTicketConfirmationEmail(
 
       return {
         ticketCode: ticket.ticketCode,
-        section: ticket.seat.section,
-        row: ticket.seat.row,
-        seatLabel: ticket.seat.label,
+        section: seat?.section ?? "General",
+        row: seat?.row ?? "A",
+        seatLabel: seat?.label ?? ticket.seatId,
         tierLabel: ticket.tierLabel,
         priceFormatted: formatCents(ticket.priceCents, order.currency),
         qrSrc: `cid:${contentId}`,
-        capacity: ticket.seat.capacity,
+        capacity: seat?.capacity ?? 1,
       };
     })
   );
@@ -148,7 +146,7 @@ export async function sendTicketConfirmationEmail(
   const { data, error } = await resend.emails.send({
     from,
     to: [order.customerEmail],
-    subject: `Your Sightline Pass: ${order.event.title} (${order.bookingRef})`,
+    subject: `Your Sightline Pass: ${event.title} (${order.bookingRef})`,
     html,
     attachments: attachments.map((a) => ({
       filename: a.filename,
@@ -159,19 +157,18 @@ export async function sendTicketConfirmationEmail(
 
   if (error) {
     console.error("Resend email delivery error:", error);
-    // Also generate browser-viewable preview HTML if requested
     let previewHtml: string | undefined;
     if (options?.includePreviewHtml) {
       const previewItems: EmailTicketItem[] = await Promise.all(
-        payloads.map(async ({ ticket, payload }) => ({
+        payloads.map(async ({ ticket, seat, payload }) => ({
           ticketCode: ticket.ticketCode,
-          section: ticket.seat.section,
-          row: ticket.seat.row,
-          seatLabel: ticket.seat.label,
+          section: seat?.section ?? "General",
+          row: seat?.row ?? "A",
+          seatLabel: seat?.label ?? ticket.seatId,
           tierLabel: ticket.tierLabel,
           priceFormatted: formatCents(ticket.priceCents, order.currency),
           qrSrc: await generateTicketQrDataUrl(payload),
-          capacity: ticket.seat.capacity,
+          capacity: seat?.capacity ?? 1,
         }))
       );
       previewHtml = await render(buildEmailElement(previewItems));
@@ -185,23 +182,21 @@ export async function sendTicketConfirmationEmail(
     };
   }
 
-  await prisma.order.update({
-    where: { id: order.id },
-    data: { emailSentAt: new Date() },
-  });
+  order.emailSentAt = new Date().toISOString();
+  await saveOrderToRuntimeAndCookie(order);
 
   let previewHtml: string | undefined;
   if (options?.includePreviewHtml) {
     const previewItems: EmailTicketItem[] = await Promise.all(
-      payloads.map(async ({ ticket, payload }) => ({
+      payloads.map(async ({ ticket, seat, payload }) => ({
         ticketCode: ticket.ticketCode,
-        section: ticket.seat.section,
-        row: ticket.seat.row,
-        seatLabel: ticket.seat.label,
+        section: seat?.section ?? "General",
+        row: seat?.row ?? "A",
+        seatLabel: seat?.label ?? ticket.seatId,
         tierLabel: ticket.tierLabel,
         priceFormatted: formatCents(ticket.priceCents, order.currency),
         qrSrc: await generateTicketQrDataUrl(payload),
-        capacity: ticket.seat.capacity,
+        capacity: seat?.capacity ?? 1,
       }))
     );
     previewHtml = await render(buildEmailElement(previewItems));
