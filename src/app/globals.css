@@ -1,0 +1,119 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-space-grotesk), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian: #09090b;
+  --color-surface-1: #111116;
+  --color-surface-2: #18181f;
+  --color-seat-available: #38bdf8;
+  --color-seat-selected: #a855f7;
+  --color-seat-held: #fb923c;
+  --color-seat-sold: #27272a;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-obsidian: #09090b;
+  --hud-bg: rgba(12, 12, 17, 0.72);
+  --hud-bg-strong: rgba(12, 12, 17, 0.88);
+  --hud-border: rgba(255, 255, 255, 0.09);
+  --hud-border-bright: rgba(255, 255, 255, 0.18);
+}
+
+* {
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+html,
+body {
+  background-color: #09090b;
+  color: #f4f4f5;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ─── Spatial Obsidian Glass HUD Primitives ─────────────────────────────── */
+
+.hud-glass {
+  background: rgba(11, 11, 16, 0.72);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 20px 50px -15px rgba(0, 0, 0, 0.75),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+}
+
+.hud-glass-strong {
+  background: rgba(10, 10, 15, 0.88);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    0 24px 64px -12px rgba(0, 0, 0, 0.85),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.07);
+}
+
+.hud-grid-bg {
+  background-image:
+    radial-gradient(circle at 20% 0%, rgba(168, 85, 247, 0.14), transparent 40%),
+    radial-gradient(circle at 82% 10%, rgba(56, 189, 248, 0.12), transparent 42%),
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+}
+
+/* ─── 3D Collectible Holographic Ticket Sheen ───────────────────────────── */
+
+.ticket-perspective {
+  perspective: 1400px;
+}
+
+.ticket-holo-foil {
+  background: conic-gradient(
+    from 125deg at var(--glare-x, 50%) var(--glare-y, 50%),
+    rgba(56, 189, 248, 0.25),
+    rgba(168, 85, 247, 0.28),
+    rgba(245, 158, 11, 0.22),
+    rgba(34, 211, 238, 0.24),
+    rgba(236, 72, 153, 0.22),
+    rgba(56, 189, 248, 0.25)
+  );
+  mix-blend-mode: color-dodge;
+}
+
+/* ─── Subtle Dark Scrollbars ────────────────────────────────────────────── */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+/* ─── Print Ticket Pass Optimization ────────────────────────────────────── */
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #09090b !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+}
